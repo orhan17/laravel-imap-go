@@ -350,7 +350,16 @@ func TestMoveAndCopy(t *testing.T) {
 			inbox, _ := c.Query("INBOX").Get(ctx)
 			archive, _ := c.Query("Archive").Get(ctx)
 			trash, _ := c.Query("Trash").Get(ctx)
-			if !reflect.DeepEqual(subjects(inbox), []string{"Copy me"}) || !reflect.DeepEqual(subjects(archive), []string{"Already archived", "Move me"}) || !reflect.DeepEqual(subjects(trash), []string{"Copy me"}) {
+			// Without UIDPLUS, the original stays flagged as deleted, since
+			// EXPUNGE would remove every deleted message of the folder.
+			wantInbox := []string{"Copy me"}
+			if rev1 {
+				wantInbox = []string{"Move me", "Copy me"}
+				if !inbox[0].HasFlag(`\Deleted`) {
+					t.Errorf("the original of the move isn't flagged as deleted: %v", inbox[0].Flags)
+				}
+			}
+			if !reflect.DeepEqual(subjects(inbox), wantInbox) || !reflect.DeepEqual(subjects(archive), []string{"Already archived", "Move me"}) || !reflect.DeepEqual(subjects(trash), []string{"Copy me"}) {
 				t.Errorf("INBOX %v, Archive %v, Trash %v", subjects(inbox), subjects(archive), subjects(trash))
 			}
 
@@ -393,20 +402,24 @@ func TestDeleteAndRestore(t *testing.T) {
 				t.Fatal(err)
 			}
 			gone, _ := c.Query("INBOX").Find(ctx, uids[2])
-			if err := gone.Delete(ctx, true); err != nil {
+			err := gone.Delete(ctx, true)
+			// UID EXPUNGE removes only the message. A server without UIDPLUS
+			// could only expunge every message flagged as deleted, so Delete
+			// refuses before it changes anything.
+			want, deleted := []string{"Keep", "Undo"}, 3
+			if rev1 {
+				want, deleted = []string{"Keep", "Undo", "Gone"}, 2
+				if !errors.Is(err, imap.ErrNoUIDPlus) {
+					t.Errorf("Delete(true) without UIDPLUS = %v, want ErrNoUIDPlus", err)
+				}
+			} else if err != nil {
 				t.Fatal(err)
 			}
 			got, _ := c.Query("INBOX").Get(ctx)
-			// UID EXPUNGE removes only the message, while a server without
-			// UIDPLUS expunges every message flagged as deleted.
-			want := []string{"Keep", "Undo"}
-			if rev1 {
-				want = []string{"Undo"}
-			}
 			if !reflect.DeepEqual(subjects(got), want) {
 				t.Errorf("after Delete(true), INBOX has %v, want %v", subjects(got), want)
 			}
-			events.AssertDispatchedTimes[imap.MessageDeleted](3)
+			events.AssertDispatchedTimes[imap.MessageDeleted](deleted)
 		})
 	}
 }

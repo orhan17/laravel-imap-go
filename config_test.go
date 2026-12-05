@@ -25,11 +25,10 @@ func TestTheDefaultsAreThePHPPackages(t *testing.T) {
 	want := imap.Config{
 		Default: "default",
 		Accounts: map[string]imap.Account{"default": {
-			Host:         "localhost",
-			Port:         993,
-			Encryption:   imap.SSL,
-			ValidateCert: true,
-			Timeout:      30 * time.Second,
+			Host:       "localhost",
+			Port:       993,
+			Encryption: imap.SSL,
+			Timeout:    30 * time.Second,
 		}},
 		Order:     imap.Ascending,
 		FetchBody: true,
@@ -52,7 +51,7 @@ func TestTheEnvironmentConfiguresTheDefaultAccount(t *testing.T) {
 	}))
 
 	got := imap.From(client.Context()).Config().Accounts["default"]
-	want := imap.Account{Host: "imap.gmail.com", Port: 143, Encryption: imap.StartTLS, Username: "taylor@gmail.com", Password: "app-password", Authentication: imap.OAuth, Timeout: 12 * time.Second}
+	want := imap.Account{Host: "imap.gmail.com", Port: 143, Encryption: imap.StartTLS, SkipCertValidation: true, Username: "taylor@gmail.com", Password: "app-password", Authentication: imap.OAuth, Timeout: 12 * time.Second}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("the default account = %+v, want %+v", got, want)
 	}
@@ -82,11 +81,13 @@ func TestNamedAccountsTakeTheDefaultAccountsValuesTheyDontSet(t *testing.T) {
 		t.Fatalf("Config() = %+v, want three accounts with support-desk as the default", cfg)
 	}
 	support := cfg.Accounts["support-desk"]
-	if support.Host != "imap.gmail.com" || support.Port != 143 || support.Username != "taylor@example.com" || support.Password != "default-password" {
+	// On a host of its own, it doesn't take the default account's
+	// username and password.
+	if support.Host != "imap.gmail.com" || support.Port != 143 || support.Username != "" || support.Password != "" {
 		t.Errorf("support-desk = %+v", support)
 	}
 	billing := cfg.Accounts["billing"]
-	if billing.Host != "mail.example.com" || billing.Port != 993 || billing.Username != "billing@example.com" || billing.Encryption != imap.NoTLS {
+	if billing.Host != "mail.example.com" || billing.Port != 993 || billing.Username != "billing@example.com" || billing.Password != "default-password" || billing.Encryption != imap.NoTLS {
 		t.Errorf("billing = %+v", billing)
 	}
 

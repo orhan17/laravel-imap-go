@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	laravel "go.laravel.com"
@@ -56,9 +57,12 @@ type Account struct {
 	Port int
 	// Encryption secures the connection, SSL unless set.
 	Encryption Encryption
-	// ValidateCert checks the server's certificate. Turn it off only for a
-	// server with a self-signed certificate you trust.
-	ValidateCert bool
+	// SkipCertValidation turns off the check of the server's certificate,
+	// which is on unless set. Set it only for a server with a self-signed
+	// certificate you trust: anyone between you and the server could
+	// otherwise pose as it and read the password. IMAP_VALIDATE_CERT=false
+	// sets it.
+	SkipCertValidation bool
 	// Username is the name the account logs in with, usually the address.
 	Username string
 	// Password is the account's password, or its OAuth access token. It is
@@ -74,7 +78,7 @@ type Account struct {
 	// Timeout limits connecting and logging in, 30 seconds unless set.
 	Timeout time.Duration
 	// TLSConfig, when set, is the TLS configuration, such as one with a
-	// certificate authority of your own. ValidateCert still applies.
+	// certificate authority of your own. SkipCertValidation still applies.
 	TLSConfig *tls.Config `json:"-"`
 }
 
@@ -138,6 +142,11 @@ type Config struct {
 type IMAP struct {
 	configure []func(cfg *Config)
 	cfg       Config
+
+	// shared are the clients of messages and folders from queued events,
+	// one per account, by name.
+	sharedMu sync.Mutex
+	shared   map[string]*Client
 }
 
 // ErrUnknownAccount is the error for an account name the configuration
@@ -153,11 +162,10 @@ func New(configure ...func(cfg *Config)) *IMAP {
 // defaultAccount is the PHP package's default account.
 func defaultAccount() Account {
 	return Account{
-		Host:         "localhost",
-		Port:         993,
-		Encryption:   SSL,
-		ValidateCert: true,
-		Timeout:      30 * time.Second,
+		Host:       "localhost",
+		Port:       993,
+		Encryption: SSL,
+		Timeout:    30 * time.Second,
 	}
 }
 
@@ -214,7 +222,12 @@ func readAccount(env *config.Env, prefix string, base Account) Account {
 		return port, nil
 	})
 	acc.Encryption = env.Value(prefix+"ENCRYPTION", base.Encryption, parseEncryption)
-	acc.ValidateCert = env.Bool(prefix+"VALIDATE_CERT", base.ValidateCert)
+	acc.SkipCertValidation = !env.Bool(prefix+"VALIDATE_CERT", !base.SkipCertValidation)
+	// An account on a host of its own doesn't log in with another
+	// account's username and password.
+	if acc.Host != base.Host {
+		base.Username, base.Password = "", ""
+	}
 	acc.Username = env.String(prefix+"USERNAME", base.Username)
 	acc.Password = env.String(prefix+"PASSWORD", base.Password)
 	acc.Authentication = env.Value(prefix+"AUTHENTICATION", base.Authentication, parseAuthentication)
@@ -330,6 +343,29 @@ func (p *IMAP) Account(name string) (*Client, error) {
 	}
 
 	return p.client(name, acc), nil
+}
+
+// sharedClient returns the client that messages and folders from queued
+// events use to reach the account with name. There is one per account, so
+// a queue worker keeps one connection to each account rather than opening
+// one for every event; it reconnects when the connection breaks.
+func (p *IMAP) sharedClient(name string) (*Client, error) {
+	p.sharedMu.Lock()
+	defer p.sharedMu.Unlock()
+
+	if c, ok := p.shared[name]; ok {
+		return c, nil
+	}
+	c, err := p.Account(name)
+	if err != nil {
+		return nil, err
+	}
+	if p.shared == nil {
+		p.shared = map[string]*Client{}
+	}
+	p.shared[name] = c
+
+	return c, nil
 }
 
 // Make returns a client for an account that isn't in the configuration,

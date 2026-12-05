@@ -32,7 +32,8 @@ const (
 // failed attempt, up to a minute, and then fetches the messages that arrived
 // meanwhile. It reports each failure, and a message it can't read, and goes
 // on. It returns an error only when it can't connect at first, so a wrong
-// setting shows at once, or when handle returns one. handle and the
+// setting shows at once, or when handle returns one, after it handled the
+// rest of the messages that arrived together. handle and the
 // listeners receive a context that ctx's end doesn't cancel, so the message
 // at hand is finished.
 func (f *Folder) Idle(ctx context.Context, handle func(ctx context.Context, m *Message) error) error {
@@ -40,7 +41,10 @@ func (f *Folder) Idle(ctx context.Context, handle func(ctx context.Context, m *M
 		return errors.New("imap: Idle needs a function")
 	}
 	ctx = orBackground(ctx)
-	base := f.client
+	base, err := f.conn(ctx)
+	if err != nil {
+		return err
+	}
 	arrived := make(chan struct{}, 1)
 	c := &Client{name: base.name, account: base.account, options: base.options, imap: base.imap}
 	c.onData = &imapclient.UnilateralDataHandler{Mailbox: func(data *imapclient.UnilateralDataMailbox) {
@@ -102,15 +106,22 @@ func (f *Folder) Idle(ctx context.Context, handle func(ctx context.Context, m *M
 			continue
 		}
 		slices.SortFunc(messages, func(a, b *Message) int { return cmp.Compare(a.UID, b.UID) })
+		// The whole batch is handled even when handle stops Idle, since a
+		// new Idle starts after the newest message and would never see the
+		// rest.
+		var stop error
 		for _, m := range messages {
 			next = max(next, m.UID+1)
 			// The idle connection is busy idling, so changes to the message
 			// go through the folder's own client.
 			m.client = base
 			c.dispatch(work, MessageNew{Message: m})
-			if err := handle(work, m); err != nil {
-				return err
+			if err := handle(work, m); err != nil && stop == nil {
+				stop = err
 			}
+		}
+		if stop != nil {
+			return stop
 		}
 	}
 }

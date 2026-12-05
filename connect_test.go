@@ -90,7 +90,7 @@ func TestStartTLSAndImplicitTLS(t *testing.T) {
 	t.Run("starttls", func(t *testing.T) {
 		s := startServer(t)
 		acc := s.account()
-		acc.Encryption, acc.TLSConfig, acc.ValidateCert = imap.StartTLS, &tls.Config{RootCAs: s.pool}, true
+		acc.Encryption, acc.TLSConfig = imap.StartTLS, &tls.Config{RootCAs: s.pool}
 		c := imap.NewClient(acc)
 		defer c.Disconnect()
 		if err := c.Connect(t.Context()); err != nil {
@@ -101,7 +101,7 @@ func TestStartTLSAndImplicitTLS(t *testing.T) {
 	t.Run("ssl", func(t *testing.T) {
 		s := startServer(t, func(o *serverOptions) { o.implicitTLS = true })
 		acc := s.account()
-		acc.Encryption, acc.TLSConfig, acc.ValidateCert = imap.SSL, &tls.Config{RootCAs: s.pool}, true
+		acc.Encryption, acc.TLSConfig = imap.SSL, &tls.Config{RootCAs: s.pool}
 		c := imap.NewClient(acc)
 		defer c.Disconnect()
 		if _, err := c.Folders(t.Context()); err != nil {
@@ -112,12 +112,12 @@ func TestStartTLSAndImplicitTLS(t *testing.T) {
 	t.Run("an untrusted certificate", func(t *testing.T) {
 		s := startServer(t, func(o *serverOptions) { o.implicitTLS = true })
 		acc := s.account()
-		acc.Encryption, acc.ValidateCert = imap.TLS, true
+		acc.Encryption = imap.TLS
 		if err := imap.NewClient(acc).Connect(t.Context()); err == nil || !strings.Contains(err.Error(), "certificate") {
 			t.Errorf("Connect() error = %v, want a certificate error", err)
 		}
 
-		acc.ValidateCert = false
+		acc.SkipCertValidation = true
 		c := imap.NewClient(acc)
 		defer c.Disconnect()
 		if err := c.Connect(t.Context()); err != nil {
@@ -128,7 +128,7 @@ func TestStartTLSAndImplicitTLS(t *testing.T) {
 	t.Run("an untrusted certificate with starttls", func(t *testing.T) {
 		s := startServer(t)
 		acc := s.account()
-		acc.Encryption, acc.ValidateCert = imap.StartTLS, true
+		acc.Encryption = imap.StartTLS
 		if err := imap.NewClient(acc).Connect(t.Context()); err == nil || !strings.Contains(err.Error(), "starting TLS") {
 			t.Errorf("Connect() error = %v, want a TLS error", err)
 		}

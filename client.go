@@ -86,8 +86,9 @@ func (c *Client) IsConnected() bool {
 	return c.aliveLocked()
 }
 
-// Disconnect logs out and closes the connection. A command after it
-// connects again.
+// Disconnect logs out and closes the connection. It waits for the server's
+// answer to LOGOUT no longer than the account's Timeout, then closes the
+// connection anyway. A command after it connects again.
 func (c *Client) Disconnect() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -96,7 +97,10 @@ func (c *Client) Disconnect() error {
 		c.closeLocked()
 		return nil
 	}
-	err := c.conn.Logout().Wait()
+	conn := c.conn
+	giveUp := time.AfterFunc(c.timeout(), func() { conn.Close() })
+	err := conn.Logout().Wait()
+	giveUp.Stop()
 	c.closeLocked()
 	if err != nil {
 		return fmt.Errorf("imap: logging out of %s: %w", c.address(), err)
@@ -140,6 +144,15 @@ func (c *Client) connectLocked(ctx context.Context) (*imapclient.Client, bool, e
 	return conn, true, nil
 }
 
+// timeout is the account's Timeout, or 30 seconds.
+func (c *Client) timeout() time.Duration {
+	if c.account.Timeout > 0 {
+		return c.account.Timeout
+	}
+
+	return 30 * time.Second
+}
+
 func (c *Client) address() string {
 	port := c.account.Port
 	if port == 0 {
@@ -157,7 +170,7 @@ func (c *Client) tlsConfig() *tls.Config {
 	if cfg.ServerName == "" {
 		cfg.ServerName = c.account.Host
 	}
-	if !c.account.ValidateCert {
+	if c.account.SkipCertValidation {
 		cfg.InsecureSkipVerify = true
 	}
 
@@ -171,11 +184,7 @@ func (c *Client) dial(ctx context.Context) (conn *imapclient.Client, err error) 
 	if acc.Host == "" {
 		return nil, ErrNoHost
 	}
-	timeout := acc.Timeout
-	if timeout <= 0 {
-		timeout = 30 * time.Second
-	}
-	ctx, cancel := context.WithTimeout(ctx, timeout)
+	ctx, cancel := context.WithTimeout(ctx, c.timeout())
 	defer cancel()
 
 	addr := c.address()
@@ -309,13 +318,24 @@ func (c *Client) redact(err error) error {
 	return redactSecret(err, c.account.Password)
 }
 
+// redactSecret hides secret in err's text, as it is and as an IMAP quoted
+// string escapes it, with a backslash before each " and \.
 func redactSecret(err error, secret string) error {
-	if err == nil || secret == "" || !strings.Contains(err.Error(), secret) {
+	if err == nil || secret == "" {
+		return err
+	}
+	text := err.Error()
+	for _, form := range []string{quoteEscaper.Replace(secret), secret} {
+		text = strings.ReplaceAll(text, form, redacted)
+	}
+	if text == err.Error() {
 		return err
 	}
 
-	return &redactedError{text: strings.ReplaceAll(err.Error(), secret, redacted), err: err}
+	return &redactedError{text: text, err: err}
 }
+
+var quoteEscaper = strings.NewReplacer(`\`, `\\`, `"`, `\"`)
 
 // redactedError is an error whose text hides a secret. Unwrap keeps
 // errors.Is and errors.As working.

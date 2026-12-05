@@ -58,7 +58,9 @@ func Inbox(r *web.Request) *web.Response {
 
 Each call to `Account` returns a client of its own, so two requests never share a connection or the folder it has open. A client is safe to use from several goroutines, which take turns. When its connection breaks, the next command connects again, and a read, such as a search or a fetch, that fails on a connection kept from before runs once more on a new one. The context limits a command and is never kept by the connection: when it ends, the command stops and the next one reconnects.
 
-To reach an account that isn't in the configuration, such as one a user typed in, use `imap.From(r).Make(imap.Account{...})`. Outside a Laravel application, `imap.NewClient(account)` returns a client that dispatches no events.
+To reach an account that isn't in the configuration, such as one a user typed in, use `imap.From(r).Make(imap.Account{...})`. Outside a Laravel application, `imap.NewClient(account)` returns a client that dispatches no events. Either way the server's certificate is checked unless the account sets `SkipCertValidation`, which you should set only for a server with a self-signed certificate you trust.
+
+`Disconnect` waits for the server's answer to LOGOUT no longer than the account's `Timeout`, then closes the connection anyway.
 
 ### Folders
 
@@ -158,6 +160,8 @@ err = m.Restore(ctx)                  // remove the \Deleted flag
 err = m.Save(ctx, "mail/42.eml")      // the raw message, to the default disk
 ```
 
+On a server without `MOVE`, `Move` copies the message and only after the copy succeeded flags the original as deleted and expunges it with `UID EXPUNGE`. A server that has neither `MOVE` nor `UIDPLUS` can only expunge every deleted message of the folder at once, so there the original stays flagged `\Deleted` until you call `folder.Expunge(ctx)`, and `Delete(ctx, true)` returns `imap.ErrNoUIDPlus` without changing anything. `Restore` returns `imap.ErrMessageNotFound` for a message that is gone.
+
 `imap.ParseMessage(raw)` reads an `.eml` file without a server.
 
 ### Attachments
@@ -182,7 +186,7 @@ Both save the file under its `SafeName`: the sender chooses the name, and a name
 | `FlagNew`, `FlagDeleted` | After `SetFlag` and `UnsetFlag`, with the flags |
 | `FolderNew`, `FolderMoved`, `FolderDeleted` | After `CreateFolder`, `Rename` and `Delete` |
 
-Listen to them with `laravel.Listen`. The events marshal to JSON, so listeners may be queued: a message a queued listener receives has no connection, and `Move`, `SetFlag` and the others reach its account by name through the listener's context. `Raw` isn't queued.
+Listen to them with `laravel.Listen`. The events marshal to JSON, so listeners may be queued: a message or a folder a queued listener receives has no connection, and `Move`, `SetFlag`, `Status`, `Query` and the others reach its account by name through the listener's context, on one connection per account that the worker keeps for all its jobs. `Raw` and the attachments' `Content` aren't queued, so a payload stays small: a queued listener that needs them fetches the message again with `Query(m.Folder).Find(ctx, m.UID)`.
 
 The change on the server is done when a listener runs, so a listener's error is reported rather than returned. Only clients that `Account` and `Make` return dispatch events.
 
@@ -196,7 +200,7 @@ laravel imap:idle --account=support --folder=INBOX/Tickets
 laravel imap:idle --max-messages=1000
 ```
 
-Run it under a process manager, such as Supervisor, as you run `queue:work`. `--max-messages` stops it after that many messages, so the process manager starts it afresh. Ctrl+C or `SIGTERM` stops it once it handled the messages it fetched.
+Run it under a process manager, such as Supervisor, as you run `queue:work`. `--max-messages` stops it after that many messages, so the process manager starts it afresh; when several arrive together it handles the whole batch first, which may go a little past the limit, since a new process starts after the newest message and would never see the rest. For the same reason, messages that arrive while the command isn't running aren't dispatched when it starts again. Ctrl+C or `SIGTERM` stops it once it handled the messages it fetched. Subjects in its output are quoted, so a subject can't inject terminal escapes or fake log lines.
 
 When the connection breaks, the command reconnects, waiting longer after each failed attempt, up to a minute, and then fetches the messages that arrived meanwhile. It reports each failure, and each message it can't read, and goes on. It fails at once only when it can't connect when it starts, so a wrong host or password shows in your logs right away. A dropped notification costs at most five minutes: it checks for messages itself that often.
 
@@ -272,7 +276,7 @@ The default account reads these variables:
 | `IMAP_HOST` | `localhost` | The server's host |
 | `IMAP_PORT` | `993` | The server's port |
 | `IMAP_ENCRYPTION` | `ssl` | `ssl` or `tls` for TLS from the start, `starttls`, or `notls` (also `false`) for none |
-| `IMAP_VALIDATE_CERT` | `true` | Checks the server's certificate |
+| `IMAP_VALIDATE_CERT` | `true` | Checks the server's certificate; `false` sets `SkipCertValidation` |
 | `IMAP_USERNAME` | | The name to log in with |
 | `IMAP_PASSWORD` | | The password, or the OAuth access token |
 | `IMAP_AUTHENTICATION` | | `oauth` for XOAUTH2, or empty for a password |
@@ -280,7 +284,7 @@ The default account reads these variables:
 | `IMAP_DEFAULT_ACCOUNT` | `default` | The account `Account("")` returns |
 | `IMAP_ACCOUNTS` | | More accounts, separated by commas |
 
-Each account in `IMAP_ACCOUNTS` reads the same variables with its name after `IMAP_`, in capitals and with `_` for other characters, and takes the default account's value for each one it doesn't set, as the PHP package merges them:
+Each account in `IMAP_ACCOUNTS` reads the same variables with its name after `IMAP_`, in capitals and with `_` for other characters, and takes the default account's value for each one it doesn't set, as the PHP package merges them. An account on a host of its own doesn't take the default account's username and password, so a forgotten variable can't send them to another server:
 
 ```ini
 IMAP_ACCOUNTS=support,billing

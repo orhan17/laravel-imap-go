@@ -163,16 +163,23 @@ func (m *Message) conn(ctx context.Context) (*Client, error) {
 	if m.client != nil {
 		return m.client, nil
 	}
-	if m.Account == "" || !inApp(ctx) {
-		return nil, ErrDetached
-	}
-	c, err := From(ctx).Account(m.Account)
+	c, err := sharedClient(ctx, m.Account)
 	if err != nil {
 		return nil, err
 	}
 	m.client = c
 
 	return c, nil
+}
+
+// sharedClient returns the shared client of the account with name, for a
+// message or a folder that a queued listener received.
+func sharedClient(ctx context.Context, name string) (*Client, error) {
+	if name == "" || !inApp(ctx) {
+		return nil, ErrDetached
+	}
+
+	return From(ctx).sharedClient(name)
 }
 
 // SetFlag adds flags, such as "Seen" or "Flagged", to the message, and
@@ -256,25 +263,47 @@ func (m *Message) Copy(ctx context.Context, path string) (*Message, error) {
 }
 
 // Move moves the message to the folder with path and returns it there,
-// with a UID of 0 when the server doesn't tell it (without UIDPLUS). A
-// server without MOVE gets COPY, STORE and EXPUNGE. It dispatches
-// MessageMoved.
+// with a UID of 0 when the server doesn't tell it (without UIDPLUS). It
+// dispatches MessageMoved.
+//
+// A server without MOVE gets COPY, and only when the copy succeeded, a
+// STORE of \Deleted and a UID EXPUNGE of this message. A server that has
+// neither MOVE nor UIDPLUS can only expunge every deleted message of the
+// folder at once, so the original stays in the folder, flagged \Deleted,
+// until Folder.Expunge.
 func (m *Message) Move(ctx context.Context, path string) (*Message, error) {
 	c, err := m.conn(ctx)
 	if err != nil {
 		return nil, err
 	}
-	var data *imapclient.MoveData
+	var dest goimap.NumSet
 	err = c.run(ctx, m.Folder, false, func(conn *imapclient.Client) error {
-		data, err = conn.Move(goimap.UIDSetNum(goimap.UID(m.UID)), path).Wait()
-		return err
+		uids := goimap.UIDSetNum(goimap.UID(m.UID))
+		if conn.Caps().Has(goimap.CapMove) {
+			data, err := conn.Move(uids, path).Wait()
+			if data != nil {
+				dest = data.DestUIDs
+			}
+			return err
+		}
+		// go-imap's own fallback sends COPY, STORE and EXPUNGE at once, so
+		// a copy that fails still deletes the message.
+		data, err := conn.Copy(uids, path).Wait()
+		if err != nil {
+			return err
+		}
+		dest = data.DestUIDs
+		if err := conn.Store(uids, &goimap.StoreFlags{Op: goimap.StoreFlagsAdd, Silent: true, Flags: []goimap.Flag{goimap.FlagDeleted}}, nil).Close(); err != nil {
+			return err
+		}
+		if !conn.Caps().Has(goimap.CapUIDPlus) {
+			return nil
+		}
+
+		return conn.UIDExpunge(uids).Close()
 	})
 	if err != nil {
 		return nil, fmt.Errorf("imap: moving the message %d from %q to %q: %w", m.UID, m.Folder, path, err)
-	}
-	var dest goimap.NumSet
-	if data != nil {
-		dest = data.DestUIDs
 	}
 	moved := m.movedTo(path, dest)
 	c.dispatch(ctx, MessageMoved{Message: m, Moved: moved})
@@ -297,8 +326,14 @@ func (m *Message) movedTo(path string, dest goimap.NumSet) *Message {
 	return &moved
 }
 
+// ErrNoUIDPlus is the error for removing one message for good on a server
+// without UIDPLUS, whose EXPUNGE would remove every message of the folder
+// flagged as deleted.
+var ErrNoUIDPlus = errors.New("imap: the server can't remove one message for good without UIDPLUS: delete it without expunging, then call Folder.Expunge to remove every deleted message of the folder")
+
 // Delete flags the message as deleted and, when expunge is true, removes
-// it for good. It dispatches MessageDeleted.
+// it for good. It dispatches MessageDeleted. On a server without UIDPLUS,
+// Delete with expunge returns ErrNoUIDPlus before it changes anything.
 func (m *Message) Delete(ctx context.Context, expunge bool) error {
 	c, err := m.conn(ctx)
 	if err != nil {
@@ -306,17 +341,17 @@ func (m *Message) Delete(ctx context.Context, expunge bool) error {
 	}
 	err = c.run(ctx, m.Folder, false, func(conn *imapclient.Client) error {
 		uids := goimap.UIDSetNum(goimap.UID(m.UID))
+		if expunge && !conn.Caps().Has(goimap.CapUIDPlus) {
+			return ErrNoUIDPlus
+		}
 		if err := conn.Store(uids, &goimap.StoreFlags{Op: goimap.StoreFlagsAdd, Silent: true, Flags: []goimap.Flag{goimap.FlagDeleted}}, nil).Close(); err != nil {
 			return err
 		}
 		if !expunge {
 			return nil
 		}
-		if conn.Caps().Has(goimap.CapUIDPlus) {
-			return conn.UIDExpunge(uids).Close()
-		}
 
-		return conn.Expunge().Close()
+		return conn.UIDExpunge(uids).Close()
 	})
 	if err != nil {
 		return fmt.Errorf("imap: deleting the message %d in %q: %w", m.UID, m.Folder, err)
@@ -330,14 +365,22 @@ func (m *Message) Delete(ctx context.Context, expunge bool) error {
 }
 
 // Restore removes the \Deleted flag of a message that wasn't expunged. It
-// dispatches MessageRestored.
+// dispatches MessageRestored, and returns ErrMessageNotFound for a message
+// that is gone.
 func (m *Message) Restore(ctx context.Context) error {
 	c, err := m.conn(ctx)
 	if err != nil {
 		return err
 	}
 	err = c.run(ctx, m.Folder, false, func(conn *imapclient.Client) error {
-		return conn.Store(goimap.UIDSetNum(goimap.UID(m.UID)), &goimap.StoreFlags{Op: goimap.StoreFlagsDel, Silent: true, Flags: []goimap.Flag{goimap.FlagDeleted}}, nil).Close()
+		// Without Silent, the server answers with the message's flags, so a
+		// message that is gone shows up as no answer.
+		answered, err := conn.Store(goimap.UIDSetNum(goimap.UID(m.UID)), &goimap.StoreFlags{Op: goimap.StoreFlagsDel, Flags: []goimap.Flag{goimap.FlagDeleted}}, nil).Collect()
+		if err == nil && len(answered) == 0 {
+			return ErrMessageNotFound
+		}
+
+		return err
 	})
 	if err != nil {
 		return fmt.Errorf("imap: restoring the message %d in %q: %w", m.UID, m.Folder, err)

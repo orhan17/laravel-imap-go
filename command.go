@@ -65,7 +65,7 @@ func (i *IdleCommand) Run(ctx context.Context, c *console.Console) error {
 	c.Infof("Waiting for new messages in %s.", folder.Path)
 	handled := 0
 	err = folder.Idle(ctx, func(_ context.Context, m *Message) error {
-		c.Infof("New message received: %s", m.Subject)
+		c.Infof("New message received: %q", m.Subject)
 		handled++
 		if i.maxMessages > 0 && handled >= i.maxMessages {
 			return errEnough

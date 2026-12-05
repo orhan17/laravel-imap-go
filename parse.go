@@ -10,6 +10,7 @@ import (
 	"net/textproto"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/emersion/go-message"
@@ -200,11 +201,45 @@ var dateLayouts = []string{
 	time.RFC3339,
 }
 
+// obsoleteZones are the zone names RFC 5322 still accepts, by their offsets.
+var obsoleteZones = map[string]string{
+	"UT": "+0000", "GMT": "+0000", "Z": "+0000",
+	"EST": "-0500", "EDT": "-0400", "CST": "-0600", "CDT": "-0500",
+	"MST": "-0700", "MDT": "-0600", "PST": "-0800", "PDT": "-0700",
+}
+
+// numericZone replaces a date's zone name with its offset, since Go reads an
+// unknown name as UTC. It returns false for a zone name with no known
+// offset, such as CET, and drops a name that follows an offset.
+func numericZone(value string) (string, bool) {
+	i := strings.LastIndexByte(value, ' ')
+	if i < 0 {
+		return value, true
+	}
+	zone := value[i+1:]
+	if offset, ok := obsoleteZones[strings.ToUpper(zone)]; ok {
+		return value[:i+1] + offset, true
+	}
+	if strings.IndexFunc(zone, func(r rune) bool { return !unicode.IsLetter(r) }) >= 0 {
+		return value, true
+	}
+	before := strings.TrimSpace(value[:i])
+	if j := strings.LastIndexByte(before, ' '); j >= 0 && len(before)-j == 6 && strings.ContainsAny(before[j+1:j+2], "+-") {
+		return before, true
+	}
+
+	return value, false
+}
+
 // parseDate parses a Date header, or returns the zero time for one that
 // can't be read, as the PHP package's fallback_date does.
 func parseDate(value string) time.Time {
 	value = strings.TrimSpace(value)
 	if value == "" {
+		return time.Time{}
+	}
+	value, ok := numericZone(value)
+	if !ok {
 		return time.Time{}
 	}
 	if t, err := netmail.ParseDate(value); err == nil {

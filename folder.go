@@ -47,9 +47,28 @@ func (f *Folder) hasAttribute(attr goimap.MailboxAttr) bool {
 	return slices.ContainsFunc(f.Attributes, func(a string) bool { return strings.EqualFold(a, string(attr)) })
 }
 
-// Client returns the client the folder came from.
+// Client returns the client the folder came from, or nil for a folder that
+// a queued listener received.
 func (f *Folder) Client() *Client {
 	return f.client
+}
+
+// conn returns the client of the folder. A folder that a queued listener
+// received has none, so it reaches its account through ctx's application.
+func (f *Folder) conn(ctx context.Context) (*Client, error) {
+	if f.client != nil {
+		return f.client, nil
+	}
+	if f.Path == "" {
+		return nil, ErrDetached
+	}
+	c, err := sharedClient(ctx, f.Account)
+	if err != nil {
+		return nil, err
+	}
+	f.client = c
+
+	return c, nil
 }
 
 func (c *Client) folder(data *goimap.ListData) *Folder {
@@ -194,8 +213,11 @@ func (c *Client) DeleteFolder(ctx context.Context, path string) error {
 // Delete deletes the folder and the messages in it. It dispatches
 // FolderDeleted.
 func (f *Folder) Delete(ctx context.Context) error {
-	c := f.client
-	err := c.run(ctx, "", false, func(conn *imapclient.Client) error {
+	c, err := f.conn(ctx)
+	if err != nil {
+		return err
+	}
+	err = c.run(ctx, "", false, func(conn *imapclient.Client) error {
 		// Some servers refuse to delete the selected folder, so CLOSE
 		// leaves it first. CLOSE also expunges it, which deleting does
 		// anyway, and works on every server, unlike UNSELECT.
@@ -222,9 +244,12 @@ func (f *Folder) Rename(ctx context.Context, path string) error {
 	if path == "" {
 		return errors.New("imap: a folder needs a path")
 	}
-	c := f.client
+	c, err := f.conn(ctx)
+	if err != nil {
+		return err
+	}
 	old := *f
-	err := c.run(ctx, "", false, func(conn *imapclient.Client) error {
+	err = c.run(ctx, "", false, func(conn *imapclient.Client) error {
 		// The server keeps the folder selected under its new name, so the
 		// next command on the old path must select that path again.
 		if c.selected == f.Path {
@@ -248,14 +273,22 @@ func (f *Folder) Rename(ctx context.Context, path string) error {
 
 // Subscribe adds the folder to the account's subscribed folders.
 func (f *Folder) Subscribe(ctx context.Context) error {
-	return f.client.run(ctx, "", false, func(conn *imapclient.Client) error {
+	c, err := f.conn(ctx)
+	if err != nil {
+		return err
+	}
+	return c.run(ctx, "", false, func(conn *imapclient.Client) error {
 		return conn.Subscribe(f.Path).Wait()
 	})
 }
 
 // Unsubscribe removes the folder from the account's subscribed folders.
 func (f *Folder) Unsubscribe(ctx context.Context) error {
-	return f.client.run(ctx, "", false, func(conn *imapclient.Client) error {
+	c, err := f.conn(ctx)
+	if err != nil {
+		return err
+	}
+	return c.run(ctx, "", false, func(conn *imapclient.Client) error {
 		return conn.Unsubscribe(f.Path).Wait()
 	})
 }
@@ -276,7 +309,11 @@ type Status struct {
 // Status returns the folder's counts, without selecting it.
 func (f *Folder) Status(ctx context.Context) (Status, error) {
 	var status Status
-	err := f.client.run(ctx, "", true, func(conn *imapclient.Client) error {
+	c, err := f.conn(ctx)
+	if err != nil {
+		return status, err
+	}
+	err = c.run(ctx, "", true, func(conn *imapclient.Client) error {
 		data, err := conn.Status(f.Path, &goimap.StatusOptions{NumMessages: true, NumUnseen: true, UIDNext: true, UIDValidity: true}).Wait()
 		if err != nil {
 			return folderError(f.Path, err)
@@ -304,7 +341,11 @@ func (f *Folder) Append(ctx context.Context, raw []byte, flags []string, date ti
 		return 0, errors.New("imap: the message to append is empty")
 	}
 	var uid uint32
-	err := f.client.run(ctx, "", false, func(conn *imapclient.Client) error {
+	c, err := f.conn(ctx)
+	if err != nil {
+		return 0, err
+	}
+	err = c.run(ctx, "", false, func(conn *imapclient.Client) error {
 		cmd := conn.Append(f.Path, int64(len(raw)), &goimap.AppendOptions{Flags: toFlags(flags), Time: date})
 		if _, err := bytes.NewReader(raw).WriteTo(cmd); err != nil {
 			cmd.Close()
@@ -330,13 +371,23 @@ func (f *Folder) Append(ctx context.Context, raw []byte, flags []string, date ti
 
 // Expunge removes the folder's messages flagged as deleted for good.
 func (f *Folder) Expunge(ctx context.Context) error {
-	return f.client.run(ctx, f.Path, false, func(conn *imapclient.Client) error {
+	c, err := f.conn(ctx)
+	if err != nil {
+		return err
+	}
+	return c.run(ctx, f.Path, false, func(conn *imapclient.Client) error {
 		return conn.Expunge().Close()
 	})
 }
 
-// Query starts a query for the folder's messages.
+// Query starts a query for the folder's messages. For a folder that a
+// queued listener received, the query reaches the folder's account when it
+// runs.
 func (f *Folder) Query() *Query {
+	if f.client == nil {
+		return &Query{account: f.Account, folder: f.Path, page: 1, fetchBody: true}
+	}
+
 	return f.client.Query(f.Path)
 }
 

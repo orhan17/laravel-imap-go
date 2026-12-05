@@ -19,7 +19,10 @@ import (
 //
 //	messages, err := client.Query("INBOX").Unseen().From("taylor@laravel.com").Limit(10, 1).Get(ctx)
 type Query struct {
-	client     *Client
+	client *Client
+	// account is the account of a folder that a queued listener received,
+	// whose client the query finds when it runs.
+	account    string
 	folder     string
 	criteria   goimap.SearchCriteria
 	aboveUID   uint32
@@ -215,7 +218,10 @@ func (q *Query) AfterUID(uid uint32) *Query {
 		return q.UID()
 	}
 	q.aboveUID = max(q.aboveUID, uid)
-	q.criteria.UID = append(q.criteria.UID, goimap.UIDSet{goimap.UIDRange{Start: goimap.UID(uid + 1), Stop: 0}})
+	// The highest UID rather than *, since uid+1:* also matches the last
+	// message when its UID is below uid+1, which Search's filter can't undo
+	// inside Not or Or.
+	q.criteria.UID = append(q.criteria.UID, goimap.UIDSet{goimap.UIDRange{Start: goimap.UID(uid + 1), Stop: goimap.UID(^uint32(0))}})
 
 	return q
 }
@@ -313,14 +319,33 @@ func (q *Query) String() string {
 	return fmt.Sprintf("%s: %+v", q.folder, q.criteria)
 }
 
+// conn returns the query's client, which a query of a folder from a queued
+// event finds through ctx's application.
+func (q *Query) conn(ctx context.Context) (*Client, error) {
+	if q.client != nil {
+		return q.client, nil
+	}
+	c, err := sharedClient(ctx, q.account)
+	if err != nil {
+		return nil, err
+	}
+	q.client = c
+
+	return c, nil
+}
+
 // Search returns the UIDs of the messages that match, in the query's order,
 // without a limit.
 func (q *Query) Search(ctx context.Context) ([]uint32, error) {
 	if q.folder == "" {
 		return nil, fmt.Errorf("%w: the query has no folder", ErrFolderNotFound)
 	}
+	c, err := q.conn(ctx)
+	if err != nil {
+		return nil, err
+	}
 	var found []goimap.UID
-	err := q.client.run(ctx, q.folder, true, func(conn *imapclient.Client) error {
+	err = c.run(ctx, q.folder, true, func(conn *imapclient.Client) error {
 		data, err := conn.UIDSearch(&q.criteria, nil).Wait()
 		if err != nil {
 			return err
@@ -509,7 +534,11 @@ func (q *Query) fetch(ctx context.Context, uids []uint32) ([]*Message, error) {
 		set.AddNum(goimap.UID(uid))
 	}
 	fetched := map[uint32]*imapclient.FetchMessageBuffer{}
-	err := q.client.run(ctx, q.folder, true, func(conn *imapclient.Client) error {
+	c, err := q.conn(ctx)
+	if err != nil {
+		return nil, err
+	}
+	err = c.run(ctx, q.folder, true, func(conn *imapclient.Client) error {
 		clear(fetched)
 		cmd := conn.Fetch(set, options)
 		for data := cmd.Next(); data != nil; data = cmd.Next() {

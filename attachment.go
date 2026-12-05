@@ -28,8 +28,10 @@ type Attachment struct {
 	ContentID string `json:"content_id"`
 	// Size is the size of Content in bytes.
 	Size int `json:"size"`
-	// Content is the decoded file.
-	Content []byte `json:"content"`
+	// Content is the decoded file. It isn't marshaled to JSON, so a queued
+	// event stays small: a queued listener that needs it fetches the
+	// message again, with Query(m.Folder).Find(ctx, m.UID).
+	Content []byte `json:"-"`
 
 	index int
 }
@@ -89,7 +91,9 @@ func (a *Attachment) SafeName() string {
 		name = name[i+1:]
 	}
 	name = strings.Map(func(r rune) rune {
-		if unicode.IsControl(r) || strings.ContainsRune(`<>:"|?*`, r) {
+		// Format characters, such as the right-to-left override, can make
+		// "invoice\u202efdp.exe" show as "invoiceexe.pdf".
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || strings.ContainsRune(`<>:"|?*`, r) {
 			return -1
 		}
 
